@@ -1,0 +1,93 @@
+# Runs the tests when a ClickUp card is moved to TEST and writes the result back to the card.
+#
+# Trigger chain:
+#   ClickUp (card -> TEST) --webhook--> Cloudflare Worker (relay/worker.js)
+#     --repository_dispatch "clickup-test"--> this workflow --ClickUp API--> card DONE / IN PROGRESS
+#
+# It can also be started by hand: Actions tab -> "ClickUp card tests" -> Run workflow -> task id.
+
+name: ClickUp card tests
+
+on:
+  repository_dispatch:
+    types: [clickup-test]
+  workflow_dispatch:
+    inputs:
+      task_id:
+        description: ClickUp task id (e.g. z8rp3frhzj)
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  TASK_ID: ${{ github.event.client_payload.task_id || inputs.task_id }}
+  RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+  CLICKUP_API: https://api.clickup.com/api/v2
+  CLICKUP_TOKEN: ${{ secrets.CLICKUP_TOKEN }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Read the ClickUp card
+        id: task
+        run: |
+          if [[ ! "$TASK_ID" =~ ^[A-Za-z0-9_-]+$ ]]; then
+            echo "Invalid task id: '$TASK_ID'"; exit 1
+          fi
+          name=$(curl -sf -H "Authorization: $CLICKUP_TOKEN" "$CLICKUP_API/task/$TASK_ID" | jq -r '.name')
+          echo "Card: $name"
+          # A card whose name contains [broken] is tested on the demo/broken branch (red path).
+          if [[ "$name" == *"[broken]"* ]]; then ref="demo/broken"; else ref="main"; fi
+          echo "Branch to test: $ref"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+      - name: "ClickUp: comment 'tests started'"
+        env:
+          REF: ${{ steps.task.outputs.ref }}
+        run: |
+          text="🧪 Tests started on branch $REF — $RUN_URL"
+          jq -n --arg t "$text" '{comment_text: $t, notify_all: false}' |
+            curl -sf -X POST -H "Authorization: $CLICKUP_TOKEN" -H "Content-Type: application/json" \
+              -d @- "$CLICKUP_API/task/$TASK_ID/comment" > /dev/null
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.task.outputs.ref }}
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+
+      - name: Run tests
+        id: tests
+        run: |
+          set -o pipefail
+          mvn -B verify | tee maven.log
+          echo "summary=$(grep -E 'Tests run:.*Fail' maven.log | tail -1 | sed 's/\[[A-Z]*\] //')" >> "$GITHUB_OUTPUT"
+
+      - name: "ClickUp: tests passed -> DONE"
+        if: success()
+        env:
+          SUMMARY: ${{ steps.tests.outputs.summary }}
+        run: |
+          curl -sf -X PUT -H "Authorization: $CLICKUP_TOKEN" -H "Content-Type: application/json" \
+            -d '{"status": "done"}' "$CLICKUP_API/task/$TASK_ID" > /dev/null
+          text="✅ Tests passed ($SUMMARY). Card moved to DONE — $RUN_URL"
+          jq -n --arg t "$text" '{comment_text: $t, notify_all: false}' |
+            curl -sf -X POST -H "Authorization: $CLICKUP_TOKEN" -H "Content-Type: application/json" \
+              -d @- "$CLICKUP_API/task/$TASK_ID/comment" > /dev/null
+
+      - name: "ClickUp: tests failed -> back to IN PROGRESS"
+        if: failure() && steps.task.outcome == 'success'
+        run: |
+          failed=$(grep -E '^\[ERROR\] +[A-Za-z]+Test\.' maven.log 2>/dev/null | head -3 | sed 's/^\[ERROR\] *//' || true)
+          curl -sf -X PUT -H "Authorization: $CLICKUP_TOKEN" -H "Content-Type: application/json" \
+            -d '{"status": "in progress"}' "$CLICKUP_API/task/$TASK_ID" > /dev/null
+          text=$(printf '❌ Tests failed. Card moved back to IN PROGRESS — %s\n%s' "$RUN_URL" "$failed")
+          jq -n --arg t "$text" '{comment_text: $t, notify_all: false}' |
+            curl -sf -X POST -H "Authorization: $CLICKUP_TOKEN" -H "Content-Type: application/json" \
+              -d @- "$CLICKUP_API/task/$TASK_ID/comment" > /dev/null
